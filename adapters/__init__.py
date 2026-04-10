@@ -1,0 +1,1 @@
+# Adapters para coleta de odds de diferentes casas de apostas
