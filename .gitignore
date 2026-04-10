@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+
+# Sessões e segredos
+state_*.json
+.env
+*.env
+
+# Saídas geradas
+quotes.json
+opportunities.json
+debug_*.html
+debug_*.txt
+
+# Sistema
+.DS_Store
+Thumbs.db
