@@ -1,43 +1,46 @@
 """Modelos de dados para o sistema de arbitragem."""
 
-from dataclasses import dataclass
-
-
-@dataclass
-class OutcomeOdd:
-    """Representa uma odd para um resultado específico de um jogo.
-    
-    Attributes:
-        bookmaker: Nome da casa de apostas que oferece a odd
-        match: Identificador do jogo/partida (ex: "Arsenal vs Sporting")
-        market: Tipo de mercado (ex: "Resultado Final", "Ambos marcam")
-        outcome: Resultado específico (ex: "1", "X", "2" para resultado final)
-        odd: Valor da odd (ex: 2.50, 3.00)
-    """
-    bookmaker: str
-    match: str
-    market: str
-    outcome: str
-    odd: float
+import time
+from dataclasses import dataclass, field
 
 
 @dataclass
 class OddQuote:
-    """Representa uma odd coletada de uma casa de apostas.
-    
+    """Odd coletada de uma casa de aposta.
+
+    Attributes:
+        bookmaker:   Nome da casa de apostas
+        match_id:    ID único da partida (interno da casa)
+        match_name:  Nome normalizado da partida
+        market_key:  Chave do mercado normalizada
+        outcome_key: Chave do resultado normalizada
+        odd:         Valor decimal da odd
+        source_url:  URL de origem
+        timestamp:   Momento da coleta (unix time)
+    """
+    bookmaker:   str
+    match_id:    str
+    match_name:  str
+    market_key:  str
+    outcome_key: str
+    odd:         float
+    source_url:  str | None = None
+    timestamp:   float = field(default_factory=time.time)
+
+
+@dataclass
+class OutcomeOdd:
+    """Odd no formato usado pelo motor de arbitragem.
+
     Attributes:
         bookmaker: Nome da casa de apostas
-        match_id: ID único da partida
-        match_name: Nome da partida (ex: "Arsenal vs Sporting")
-        market_key: Chave do mercado normalizada
-        outcome_key: Chave do resultado normalizada
-        odd: Valor da odd
-        source_url: URL de origem (opcional)
+        match:     Nome normalizado da partida
+        market:    Chave do mercado
+        outcome:   Resultado (ex: '1', 'X', '2', 'OVER')
+        odd:       Valor decimal da odd
     """
     bookmaker: str
-    match_id: str
-    match_name: str
-    market_key: str
-    outcome_key: str
-    odd: float
-    source_url: str | None = None
+    match:     str
+    market:    str
+    outcome:   str
+    odd:       float
