@@ -1,126 +1,120 @@
-"""Adapter Superbet — coleta odds via Playwright com scroll adaptativo."""
 from __future__ import annotations
 
+import logging
 import os
 import re
-import logging
-from typing import List, Any
-from playwright.sync_api import sync_playwright, Page
+import time
+from typing import Any, Iterable
+
+from playwright.sync_api import Page, sync_playwright
 
 from models import OddQuote
 from normalizer import normalize_market_and_outcome, normalize_match_name
 
 logger = logging.getLogger(__name__)
 
-# URL de partida individual: /apostas/futebol/liga/time-vs-time-12345678
-_GAME_URL_RE = re.compile(
-    r"/apostas/[^/]+/[^/]+/[^/]+/[^/]+-\d{5,}$",
-    re.IGNORECASE,
-)
-
-
-def _scroll_until_stable(page: Page, max_rounds: int = 25, pause_ms: int = 1500) -> None:
-    """Scroll até a altura do documento estabilizar."""
-    prev_height = 0
-    stable = 0
-    for _ in range(max_rounds):
-        page.mouse.wheel(0, 3000)
-        page.wait_for_timeout(pause_ms)
-        height = page.evaluate("() => document.body.scrollHeight")
-        if height == prev_height:
-            stable += 1
-            if stable >= 2:
-                break
-        else:
-            stable = 0
-        prev_height = height
-
-
-def _safe_body_text(page: Page, timeout: int = 30000) -> str:
-    try:
-        return page.locator("body").inner_text(timeout=timeout)
-    except Exception:
-        pass
-    try:
-        return page.evaluate("() => document.body.innerText") or ""
-    except Exception:
-        return ""
+_GAME_URL_RE = re.compile(r"/apostas/.+?-\d{5,}$", re.IGNORECASE)
 
 
 def _safe_goto(page: Page, url: str, name: str = "") -> None:
-    for strategy in ("networkidle", "domcontentloaded"):
+    for wait_until in ("domcontentloaded", "load", "networkidle"):
         try:
-            page.goto(url, wait_until=strategy, timeout=60000)
+            page.goto(url, wait_until=wait_until, timeout=60000)
             return
-        except Exception as e:
-            logger.debug("[%s] goto(%s) %s falhou: %s", name, url, strategy, e)
+        except Exception as exc:
+            logger.debug("[%s] goto %s falhou em %s: %s", name, url, wait_until, exc)
+
+
+def _safe_body_text(page: Page) -> str:
+    try:
+        return page.locator("body").inner_text(timeout=10000)
+    except Exception:
+        try:
+            return page.evaluate("() => document.body.innerText") or ""
+        except Exception:
+            return ""
+
+
+def _scroll_until_stable(page: Page, max_rounds: int = 30, pause_ms: int = 1200, stable_rounds: int = 3) -> None:
+    previous_height = -1
+    same_count = 0
+
+    for _ in range(max_rounds):
+        page.mouse.wheel(0, 3500)
+        page.wait_for_timeout(pause_ms)
+        height = page.evaluate("() => document.body.scrollHeight")
+
+        if height == previous_height:
+            same_count += 1
+            if same_count >= stable_rounds:
+                break
+        else:
+            same_count = 0
+            previous_height = height
 
 
 class SuperbetAdapter:
     name = "Superbet"
 
-    def __init__(self, url: str = "https://superbet.bet.br/apostas/futebol/hoje"):
+    def __init__(self, url: str = "https://superbet.bet.br/apostas/futebol/hoje") -> None:
         self.url = url
         self.state_file = "state_superbet.json"
 
-    # ── public ───────────────────────────────────────────────────────────────
+    def fetch_quotes(self) -> list[OddQuote]:
+        started = time.perf_counter()
+        payload_quotes, dom_quotes, body_text, final_url, card_count = self._fetch_main_page()
 
-    def fetch_quotes(self) -> List[OddQuote]:
-        """Coleta todas as quotes disponíveis."""
-        quotes, body_text, final_url = self._fetch_main_page()
+        logger.info(
+            "[Superbet] cards DOM=%d | quotes DOM=%d | quotes XHR=%d | texto=%d chars",
+            card_count,
+            len(dom_quotes),
+            len(payload_quotes),
+            len(body_text),
+        )
+
+        quotes = self._merge_quotes(payload_quotes, dom_quotes)
 
         if not quotes:
             game_urls = self._detect_game_urls()
-            logger.info("[Superbet] Detectados %d jogos", len(game_urls))
-            for url in game_urls[:20]:
+            logger.info("[Superbet] Detectados %d jogos por link", len(game_urls))
+
+            extra_quotes: list[OddQuote] = []
+            for url in game_urls[:40]:
                 try:
-                    quotes.extend(self._fetch_single_game(url))
-                except Exception as e:
-                    logger.warning("[Superbet] Erro em %s: %s", url, e)
+                    extra_quotes.extend(self._fetch_single_game(url))
+                except Exception as exc:
+                    logger.warning("[Superbet] Erro em jogo %s: %s", url, exc)
+
+            quotes = self._merge_quotes(quotes, extra_quotes)
 
         if not quotes and body_text:
-            quotes = self._extract_text_fallback(body_text, final_url)
-            logger.info("[Superbet] Fallback texto: %d quotes", len(quotes))
+            fallback_quotes = self._extract_text_fallback(body_text, final_url)
+            quotes = self._merge_quotes(quotes, fallback_quotes)
+            logger.info("[Superbet] Fallback texto: %d quotes", len(fallback_quotes))
 
-        logger.info("[Superbet] Total coletado: %d quotes", len(quotes))
+        elapsed = time.perf_counter() - started
+        logger.info("[Superbet] Total coletado: %d quotes em %.2fs", len(quotes), elapsed)
         return quotes
 
-    # ── coleta principal ──────────────────────────────────────────────────────
-
-    def _fetch_main_page(self) -> tuple[List[OddQuote], str, str]:
-        captured: List[Any] = []
-        browser_closed = False
-        body_text = ""
+    def _fetch_main_page(self) -> tuple[list[OddQuote], list[OddQuote], str, str, int]:
+        captured_payloads: list[Any] = []
         final_url = self.url
+        body_text = ""
+        dom_quotes: list[OddQuote] = []
+        card_count = 0
 
-        def on_response(response):
-            if browser_closed:
-                return
+        def on_response(response) -> None:
             try:
                 if response.request.resource_type not in {"xhr", "fetch"}:
                     return
                 data = response.json()
-                # payload único
-                if isinstance(data, dict) and "matchId" in data and "markets" in data:
-                    captured.append(data)
-                # lista de partidas
-                elif isinstance(data, list):
-                    for item in data:
-                        if isinstance(item, dict) and "matchId" in item and "markets" in item:
-                            captured.append(item)
-                # wrapper com lista interna
-                elif isinstance(data, dict):
-                    for v in data.values():
-                        if isinstance(v, list):
-                            for item in v:
-                                if isinstance(item, dict) and "matchId" in item and "markets" in item:
-                                    captured.append(item)
+                captured_payloads.append(data)
             except Exception:
-                pass
+                return
 
-        with sync_playwright() as p:
-            browser, ctx = self._make_context(p)
-            page = ctx.new_page()
+        with sync_playwright() as playwright:
+            browser, context = self._make_context(playwright)
+            page = context.new_page()
             page.on("response", on_response)
 
             _safe_goto(page, self.url, self.name)
@@ -129,197 +123,342 @@ class SuperbetAdapter:
 
             final_url = page.url
             body_text = _safe_body_text(page)
-            logger.info("[Superbet] Texto: %d chars | payloads XHR: %d", len(body_text), len(captured))
+            dom_quotes, card_count = self._extract_from_dom(page, final_url)
 
-            browser_closed = True
             browser.close()
 
-        quotes: List[OddQuote] = []
-        for payload in captured:
-            quotes.extend(self._parse_payload(payload))
+        payload_quotes = self._parse_payloads(captured_payloads)
+        return payload_quotes, dom_quotes, body_text, final_url, card_count
 
-        logger.info("[Superbet] XHR → %d quotes", len(quotes))
-        return quotes, body_text, final_url
+    def _extract_from_dom(self, page: Page, source_url: str) -> tuple[list[OddQuote], int]:
+        quotes: list[OddQuote] = []
+        card_selectors = [
+            '[data-testid*="event"]',
+            '[data-testid*="match"]',
+            '[class*="eventRow"]',
+            '[class*="event-row"]',
+            '[class*="matchRow"]',
+            '[class*="match-row"]',
+            'a[href*="/apostas/"]',
+        ]
 
-    def _detect_game_urls(self) -> List[str]:
-        urls: List[str] = []
-
-        with sync_playwright() as p:
-            browser, ctx = self._make_context(p)
-            page = ctx.new_page()
-
-            _safe_goto(page, self.url, self.name)
-            _scroll_until_stable(page)
-            page.wait_for_timeout(2000)
-
+        matched_cards = []
+        for selector in card_selectors:
             try:
-                seen: set[str] = set()
-                for link in page.locator("a").all():
+                loc = page.locator(selector)
+                count = loc.count()
+                if count >= 2:
+                    matched_cards = [loc.nth(i) for i in range(count)]
+                    logger.info("[Superbet] Seletor DOM funcionando: %s (%d cards)", selector, count)
+                    break
+            except Exception:
+                continue
+
+        if not matched_cards:
+            return [], 0
+
+        complete_cards = 0
+        for index, card in enumerate(matched_cards):
+            try:
+                text = card.inner_text(timeout=1000)
+            except Exception:
+                continue
+
+            parsed = self._extract_quotes_from_card_text(text, source_url, confidence=0.92)
+            if parsed:
+                complete_cards += 1
+                quotes.extend(parsed)
+
+            if index < 3 and parsed:
+                logger.info("[Superbet] Exemplo DOM %d: %s", index + 1, parsed[0].match_name)
+
+        return quotes, len(matched_cards)
+
+    def _extract_quotes_from_card_text(self, text: str, source_url: str, confidence: float) -> list[OddQuote]:
+        text = re.sub(r"\s+", " ", text or "").strip()
+        if not text:
+            return []
+
+        text = re.sub(r"^\d{1,2}[:h]?\d{2}\s+", "", text)
+
+        patterns = [
+            re.compile(
+                r"([A-Za-zÀ-ÿ0-9\-'&\. ]{2,50})\s+vs\s+([A-Za-zÀ-ÿ0-9\-'&\. ]{2,50}).*?\b1\b\s*(\d+\.\d+)\s+\bX\b\s*(\d+\.\d+)\s+\b2\b\s*(\d+\.\d+)",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"([A-Za-zÀ-ÿ0-9\-'&\. ]{2,50})\s+([A-Za-zÀ-ÿ0-9\-'&\. ]{2,50})\s+1\s+(\d+\.\d+)\s+X\s+(\d+\.\d+)\s+2\s+(\d+\.\d+)",
+                re.IGNORECASE,
+            ),
+        ]
+
+        for pattern in patterns:
+            match = pattern.search(text)
+            if not match:
+                continue
+
+            home, away, odd1, oddx, odd2 = match.groups()
+            home = re.sub(r"^\d{1,2}[:h]?\d{2}\s+", "", home).strip()
+            away = re.sub(r"^\d{1,2}[:h]?\d{2}\s+", "", away).strip()
+
+            match_name = normalize_match_name(f"{home} vs {away}")
+            match_id = f"dom_{abs(hash((self.name, match_name, source_url)))}"
+
+            result: list[OddQuote] = []
+            for outcome, odd_str in [("1", odd1), ("X", oddx), ("2", odd2)]:
+                mk, ok = normalize_market_and_outcome("Resultado Final", outcome)
+                if mk and ok:
                     try:
-                        href = (link.get_attribute("href") or "").strip()
-                        if not href or href in seen:
-                            continue
-                        seen.add(href)
-                        full = f"https://superbet.bet.br{href}" if href.startswith("/") else href
-                        if _GAME_URL_RE.search(full) and full not in urls:
-                            urls.append(full)
-                    except Exception:
-                        pass
-                logger.info("[Superbet] Links: %d | Jogos: %d", len(seen), len(urls))
-                if urls:
-                    logger.debug("[Superbet] Exemplos: %s", urls[:3])
-            except Exception as e:
-                logger.error("[Superbet] Erro ao detectar jogos: %s", e)
+                        odd_value = float(odd_str)
+                    except ValueError:
+                        continue
 
-            browser.close()
+                    result.append(
+                        OddQuote(
+                            bookmaker=self.name,
+                            match_id=match_id,
+                            match_name=match_name,
+                            market_key=mk,
+                            outcome_key=ok,
+                            odd=odd_value,
+                            source_url=source_url,
+                            confidence=confidence,
+                        )
+                    )
 
-        return urls
+            if len(result) == 3:
+                return result
 
-    def _fetch_single_game(self, game_url: str) -> List[OddQuote]:
-        captured: List[Any] = []
-        browser_closed = False
+        return []
 
-        def on_response(response):
-            if browser_closed:
-                return
+    def _fetch_single_game(self, game_url: str) -> list[OddQuote]:
+        captured_payloads: list[Any] = []
+        body_text = ""
+
+        def on_response(response) -> None:
             try:
                 if response.request.resource_type not in {"xhr", "fetch"}:
                     return
-                data = response.json()
-                if isinstance(data, dict) and "matchId" in data and "markets" in data:
-                    captured.append(data)
-                elif isinstance(data, list):
-                    for item in data:
-                        if isinstance(item, dict) and "matchId" in item and "markets" in item:
-                            captured.append(item)
+                captured_payloads.append(response.json())
             except Exception:
-                pass
+                return
 
-        with sync_playwright() as p:
-            browser, ctx = self._make_context(p)
-            page = ctx.new_page()
+        with sync_playwright() as playwright:
+            browser, context = self._make_context(playwright)
+            page = context.new_page()
             page.on("response", on_response)
 
             _safe_goto(page, game_url, self.name)
-            page.mouse.wheel(0, 3000)
-            page.wait_for_timeout(2000)
-            browser_closed = True
+            _scroll_until_stable(page, max_rounds=8, pause_ms=800, stable_rounds=2)
+            body_text = _safe_body_text(page)
+            dom_quotes, _ = self._extract_from_dom(page, game_url)
             browser.close()
 
-        quotes: List[OddQuote] = []
-        for payload in captured:
-            quotes.extend(self._parse_payload(payload))
+        payload_quotes = self._parse_payloads(captured_payloads)
+        quotes = self._merge_quotes(payload_quotes, dom_quotes)
+
+        if not quotes and body_text:
+            quotes = self._extract_text_fallback(body_text, game_url)
+
         return quotes
 
-    # ── parsing de payload JSON ───────────────────────────────────────────────
+    def _parse_payloads(self, payloads: Iterable[Any]) -> list[OddQuote]:
+        quotes: list[OddQuote] = []
 
-    def _parse_payload(self, payload: dict) -> List[OddQuote]:
-        match_id = str(payload.get("matchId", "")).strip()
-        if not match_id:
+        def walk(node: Any) -> None:
+            if isinstance(node, dict):
+                parsed = self._parse_payload(node)
+                if parsed:
+                    quotes.extend(parsed)
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+
+        for payload in payloads:
+            walk(payload)
+
+        deduped = self._merge_quotes(quotes, [])
+        logger.info("[Superbet] XHR -> %d quotes úteis", len(deduped))
+        return deduped
+
+    def _parse_payload(self, payload: dict[str, Any]) -> list[OddQuote]:
+        market_list = payload.get("markets")
+        if not isinstance(market_list, list):
             return []
 
-        match_name = normalize_match_name(
-            self._infer_match_name(payload) or f"match_{match_id}"
-        )
-        quotes: List[OddQuote] = []
+        match_id = str(
+            payload.get("matchId")
+            or payload.get("fixtureId")
+            or payload.get("eventId")
+            or ""
+        ).strip()
 
-        for market in payload.get("markets", []):
-            market_name = str(market.get("name", "") or market.get("marketName", "")).strip()
+        match_name = self._infer_match_name(payload)
+        if not match_name:
+            return []
+
+        match_name = normalize_match_name(match_name)
+        if not match_id:
+            match_id = f"xhr_{abs(hash((self.name, match_name)))}"
+
+        quotes: list[OddQuote] = []
+        for market in market_list:
+            market_name = str(market.get("name") or market.get("marketName") or "").strip()
             if not market_name:
                 continue
-            for odd in market.get("odds", []):
-                if str(odd.get("status", "")).upper() not in {"ACTIVE", "OPEN", ""}:
+
+            odds = market.get("odds") or market.get("outcomes") or market.get("selections") or []
+            if not isinstance(odds, list):
+                continue
+
+            for odd in odds:
+                if not isinstance(odd, dict):
                     continue
-                odd_name = str(odd.get("name", "") or odd.get("label", "")).strip()
-                price    = odd.get("price") or odd.get("odd") or odd.get("value")
+
+                odd_name = str(
+                    odd.get("name")
+                    or odd.get("label")
+                    or odd.get("description")
+                    or ""
+                ).strip()
+
+                price = odd.get("price") or odd.get("odd") or odd.get("value")
                 if not odd_name or price is None:
                     continue
+
                 mk, ok = normalize_market_and_outcome(market_name, odd_name)
-                if not mk or not ok:
+                if not mk:
                     continue
+
+                if ok == "TEAM":
+                    # Em payload real, ainda não dá para saber se é 1 ou 2 sem mapear mandante/visitante
+                    continue
+
                 try:
                     price = float(price)
                 except Exception:
                     continue
+
                 if price <= 1.01:
                     continue
-                quotes.append(OddQuote(
-                    bookmaker=self.name,
-                    match_id=match_id,
-                    match_name=match_name,
-                    market_key=mk,
-                    outcome_key=ok,
-                    odd=price,
-                    source_url=self.url,
-                ))
+
+                quotes.append(
+                    OddQuote(
+                        bookmaker=self.name,
+                        match_id=match_id,
+                        match_name=match_name,
+                        market_key=mk,
+                        outcome_key=ok,
+                        odd=price,
+                        source_url=self.url,
+                        confidence=0.98,
+                    )
+                )
 
         return quotes
 
-    def _infer_match_name(self, payload: dict) -> str | None:
-        # tenta campos diretos
+    def _infer_match_name(self, payload: dict[str, Any]) -> str | None:
         for field in ("matchName", "fixtureName", "eventName", "name"):
-            v = payload.get(field)
-            if v and isinstance(v, str) and " " in v:
-                return v
+            value = payload.get(field)
+            if isinstance(value, str) and len(value.split()) >= 2:
+                return value
 
-        # extrai dos times via "vence a partida"
-        teams: List[str] = []
-        for market in payload.get("markets", []):
-            for odd in market.get("odds", []):
-                desc = str(odd.get("description", "")).strip()
-                if " vence a partida" in desc:
-                    team = desc.replace(" vence a partida", "").strip()
-                    if team and team.lower() not in ("resulta em empate", "empate"):
-                        teams.append(team)
-        unique = list(dict.fromkeys(teams))
-        if len(unique) >= 2:
-            return f"{unique[0]} vs {unique[1]}"
-
-        # tenta home/away diretos
-        home = payload.get("homeTeam") or payload.get("home")
-        away = payload.get("awayTeam") or payload.get("away")
-        if home and away:
+        home = payload.get("homeTeam") or payload.get("home") or payload.get("participant1")
+        away = payload.get("awayTeam") or payload.get("away") or payload.get("participant2")
+        if isinstance(home, str) and isinstance(away, str) and home.strip() and away.strip():
             return f"{home} vs {away}"
+
+        teams: list[str] = []
+        markets = payload.get("markets", [])
+        if isinstance(markets, list):
+            for market in markets:
+                if not isinstance(market, dict):
+                    continue
+
+                odds = market.get("odds") or market.get("outcomes") or market.get("selections") or []
+                if not isinstance(odds, list):
+                    continue
+
+                for odd in odds:
+                    if not isinstance(odd, dict):
+                        continue
+
+                    desc = str(odd.get("description") or odd.get("name") or "").strip()
+                    if not desc:
+                        continue
+
+                    if "vence a partida" in desc.lower():
+                        team = re.sub(r"vence a partida", "", desc, flags=re.IGNORECASE).strip()
+                        if team and "empate" not in team.lower():
+                            teams.append(team)
+
+        teams = list(dict.fromkeys(teams))
+        if len(teams) >= 2:
+            return f"{teams[0]} vs {teams[1]}"
 
         return None
 
-    # ── fallback de texto ─────────────────────────────────────────────────────
-
-    def _extract_text_fallback(self, body: str, url: str) -> List[OddQuote]:
-        """Extrai odds 1X2 da página via regex quando XHR não funciona."""
-        quotes: List[OddQuote] = []
-        pattern = re.compile(
-            r"(?:hoje|amanhã|tomorrow),?\s*\d{1,2}[h:]\d{2}\s+"
-            r"([A-Za-zÀ-ÿ0-9\-\.' ]{3,40}?)\s+"
-            r"([A-Za-zÀ-ÿ0-9\-\.' ]{3,40}?)\s+"
-            r"1\s+(\d+\.\d+)\s+X\s+(\d+\.\d+)\s+2\s+(\d+\.\d+)",
-            re.IGNORECASE,
-        )
+    def _extract_text_fallback(self, body: str, url: str) -> list[OddQuote]:
+        quotes: list[OddQuote] = []
         seen: set[str] = set()
 
-        for home, away, ho, dr, ao in pattern.findall(body):
-            try:
-                nm = normalize_match_name(f"{home.strip()} vs {away.strip()}")
-                if nm in seen:
-                    continue
-                seen.add(nm)
-                mid = f"txt_{abs(hash(nm))}"
-                for outcome, odd in [("1", float(ho)), ("X", float(dr)), ("2", float(ao))]:
-                    mk, ok = normalize_market_and_outcome("Resultado Final", outcome)
-                    if mk and ok:
-                        quotes.append(OddQuote(self.name, mid, nm, mk, ok, odd, url))
-                logger.info("[Superbet] Texto: %s vs %s %s/%s/%s", home.strip(), away.strip(), ho, dr, ao)
-            except Exception:
+        pattern = re.compile(
+            r"([A-Za-zÀ-ÿ0-9\-'\. ]{2,40})\s+vs\s+([A-Za-zÀ-ÿ0-9\-'\. ]{2,40}).*?\b1\b\s*(\d+\.\d+)\s+\bX\b\s*(\d+\.\d+)\s+\b2\b\s*(\d+\.\d+)",
+            re.IGNORECASE,
+        )
+
+        for home, away, odd1, oddx, odd2 in pattern.findall(body):
+            match_name = normalize_match_name(f"{home.strip()} vs {away.strip()}")
+            if match_name in seen:
                 continue
+            seen.add(match_name)
+
+            match_id = f"txt_{abs(hash((self.name, match_name, url)))}"
+            for outcome, value in [("1", odd1), ("X", oddx), ("2", odd2)]:
+                mk, ok = normalize_market_and_outcome("Resultado Final", outcome)
+                if mk and ok:
+                    quotes.append(
+                        OddQuote(
+                            bookmaker=self.name,
+                            match_id=match_id,
+                            match_name=match_name,
+                            market_key=mk,
+                            outcome_key=ok,
+                            odd=float(value),
+                            source_url=url,
+                            confidence=0.65,
+                        )
+                    )
 
         return quotes
 
-    # ── context helper ────────────────────────────────────────────────────────
+    def _merge_quotes(self, primary: list[OddQuote], secondary: list[OddQuote]) -> list[OddQuote]:
+        merged: list[OddQuote] = []
+        seen: set[tuple[str, str, str, str, float]] = set()
 
-    def _make_context(self, p):
-        browser = p.chromium.launch(headless=True)
-        ctx = browser.new_context(
+        for quote in [*primary, *secondary]:
+            key = (
+                quote.bookmaker,
+                quote.match_name,
+                quote.market_key,
+                quote.outcome_key,
+                round(quote.odd, 4),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(quote)
+
+        return merged
+
+    def _make_context(self, playwright):
+        browser = playwright.chromium.launch(headless=True)
+        context = browser.new_context(
             storage_state=self.state_file if os.path.exists(self.state_file) else None,
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+            viewport={"width": 1440, "height": 2200},
+            locale="pt-BR",
         )
-        return browser, ctx
+        return browser, context

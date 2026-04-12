@@ -1,83 +1,51 @@
-"""Utilitários para exibição de resultados de arbitragem."""
+from __future__ import annotations
 
-import re
-import logging
-import unicodedata
+import json
+from dataclasses import asdict, is_dataclass
+from pathlib import Path
+from typing import Any, Iterable
 
-from arbitrage import calculate_stakes, expected_return
-
-logger = logging.getLogger(__name__)
-
-
-def normalize_match_name(name: str) -> str:
-    """Normaliza o nome de uma partida removendo acentos e padronizando conectores.
-
-    Args:
-        name: Nome bruto da partida
-
-    Returns:
-        Nome normalizado para comparação (ex: "arsenal sporting")
-    """
-    if not name:
-        return ""
-    name = name.lower()
-    name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
-    name = name.replace(" vs ", " ")
-    name = name.replace(" x ", " ")
-    name = name.replace(" - ", " ")
-    name = name.replace(" fc ", " ")
-    name = name.replace(" club ", " ")
-    name = name.replace(" ca ", " ")
-    name = re.sub(r"\s+", " ", name).strip()
-    return name
+from models import OddQuote
 
 
-def print_opportunities(opportunities: list[dict], bankroll: float) -> None:
-    """Exibe as oportunidades de arbitragem encontradas de forma formatada.
+def to_serializable(obj: Any) -> Any:
+    if is_dataclass(obj):
+        return asdict(obj)
+    if isinstance(obj, list):
+        return [to_serializable(item) for item in obj]
+    if isinstance(obj, dict):
+        return {key: to_serializable(value) for key, value in obj.items()}
+    return obj
 
-    Args:
-        opportunities: Lista de oportunidades retornadas por find_arbitrage_opportunities
-        bankroll: Valor total a ser apostado (usado para cálculos)
 
-    Raises:
-        ValueError: Se bankroll for negativo ou zero
-    """
-    if bankroll <= 0:
-        raise ValueError(f"Bankroll deve ser positivo, recebido: {bankroll}")
+def save_json(filename: str, data: Any) -> None:
+    Path(filename).write_text(
+        json.dumps(to_serializable(data), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
+
+def print_opportunities(opportunities: list[dict]) -> None:
     if not opportunities:
-        logger.info("Nenhuma arbitragem encontrada.")
         print("Nenhuma arbitragem encontrada.")
         return
 
-    print(f"\nTotal de oportunidades encontradas: {len(opportunities)}")
-    print(f"Bankroll total: R$ {bankroll:.2f}\n")
-
-    for i, opp in enumerate(opportunities, start=1):
-        print("\n" + "=" * 60)
-        print(f"Oportunidade #{i}")
-        print(f"Jogo   : {opp['match']}")
-        print(f"Mercado: {opp['market']}")
-        print(f"Margem : {opp['margin']:.4f}")
-        print(f"Lucro  : {opp['profit_percent']:.2f}%")
-
-        stakes = calculate_stakes(opp["best_odds"], bankroll)
-        retorno = expected_return(opp["best_odds"], bankroll)
-        lucro = retorno - bankroll
-
+    for index, opp in enumerate(opportunities, start=1):
+        print(f"\nOportunidade #{index}")
+        print(f"Jogo: {opp['match_name']}")
+        print(f"Mercado: {opp['market_key']}")
+        print(f"Margem: {opp['margin']:.4f}")
+        print(f"Lucro teórico: {opp['profit_percent']:.2f}%")
         print("\nMelhores odds por resultado:")
-        for outcome, item in opp["best_odds"].items():
-            print(f"  {outcome}: {item.odd} | {item.bookmaker}")
-
+        for outcome, data in opp["best_by_outcome"].items():
+            print(f"  {outcome}: {data['odd']} | {data['bookmaker']}")
         print("\nDistribuição sugerida:")
-        for outcome, stake in stakes.items():
+        for outcome, stake in opp["stakes"].items():
             print(f"  {outcome}: R$ {stake:.2f}")
 
-        print(f"\nRetorno estimado : R$ {retorno:.2f}")
-        print(f"Lucro estimado   : R$ {lucro:.2f}")
 
-    logger.info(
-        "%d oportunidade(s) exibida(s). Bankroll=R$%.2f",
-        len(opportunities),
-        bankroll,
-    )
+def summarize_quotes(quotes: Iterable[OddQuote]) -> dict[str, int]:
+    summary: dict[str, int] = {}
+    for quote in quotes:
+        summary[quote.bookmaker] = summary.get(quote.bookmaker, 0) + 1
+    return summary
