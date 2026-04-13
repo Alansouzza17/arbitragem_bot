@@ -168,68 +168,79 @@ class SuperbetAdapter:
             if parsed:
                 complete_cards += 1
                 quotes.extend(parsed)
-
-            if index < 3 and parsed:
-                logger.info("[Superbet] Exemplo DOM %d: %s", index + 1, parsed[0].match_name)
+                
+            if index < 3:
+                logger.info("[Superbet] Card bruto %d: %s", index + 1, text[:300])    
 
         return quotes, len(matched_cards)
 
     def _extract_quotes_from_card_text(self, text: str, source_url: str, confidence: float) -> list[OddQuote]:
-        text = re.sub(r"\s+", " ", text or "").strip()
-        if not text:
+        raw_lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not raw_lines:
             return []
 
-        text = re.sub(r"^\d{1,2}[:h]?\d{2}\s+", "", text)
+        lines = [re.sub(r"\s+", " ", line) for line in raw_lines]
 
-        patterns = [
-            re.compile(
-                r"([A-Za-zÀ-ÿ0-9\-'&\. ]{2,50})\s+vs\s+([A-Za-zÀ-ÿ0-9\-'&\. ]{2,50}).*?\b1\b\s*(\d+\.\d+)\s+\bX\b\s*(\d+\.\d+)\s+\b2\b\s*(\d+\.\d+)",
-                re.IGNORECASE,
-            ),
-            re.compile(
-                r"([A-Za-zÀ-ÿ0-9\-'&\. ]{2,50})\s+([A-Za-zÀ-ÿ0-9\-'&\. ]{2,50})\s+1\s+(\d+\.\d+)\s+X\s+(\d+\.\d+)\s+2\s+(\d+\.\d+)",
-                re.IGNORECASE,
-            ),
-        ]
+        odd_positions = []
+        for i, line in enumerate(lines):
+            if re.fullmatch(r"\d+\.\d+", line):
+                odd_positions.append(i)
 
-        for pattern in patterns:
-            match = pattern.search(text)
-            if not match:
-                continue
+        if len(odd_positions) < 3:
+            return []
 
-            home, away, odd1, oddx, odd2 = match.groups()
-            home = re.sub(r"^\d{1,2}[:h]?\d{2}\s+", "", home).strip()
-            away = re.sub(r"^\d{1,2}[:h]?\d{2}\s+", "", away).strip()
+        # assume card 1X2 padrão: três primeiras odds pertencem a 1, X, 2
+        o1 = lines[odd_positions[0]]
+        ox = lines[odd_positions[1]]
+        o2 = lines[odd_positions[2]]
 
-            match_name = normalize_match_name(f"{home} vs {away}")
-            match_id = f"dom_{abs(hash((self.name, match_name, source_url)))}"
+        # times costumam estar nas duas linhas imediatamente antes do marcador "1"
+        idx_one_marker = None
+        for i, line in enumerate(lines):
+            if line == "1":
+                idx_one_marker = i
+                break
 
-            result: list[OddQuote] = []
-            for outcome, odd_str in [("1", odd1), ("X", oddx), ("2", odd2)]:
-                mk, ok = normalize_market_and_outcome("Resultado Final", outcome)
-                if mk and ok:
-                    try:
-                        odd_value = float(odd_str)
-                    except ValueError:
-                        continue
+        if idx_one_marker is None or idx_one_marker < 2:
+            return []
 
-                    result.append(
-                        OddQuote(
-                            bookmaker=self.name,
-                            match_id=match_id,
-                            match_name=match_name,
-                            market_key=mk,
-                            outcome_key=ok,
-                            odd=odd_value,
-                            source_url=source_url,
-                            confidence=confidence,
-                        )
+        home = lines[idx_one_marker - 2]
+        away = lines[idx_one_marker - 1]
+
+        # remove ruído óbvio
+        invalid = {"futebol", "criar aposta", "hoje", "amanhã", "premier league", "serie a", "série a"}
+        if home.lower() in invalid or away.lower() in invalid:
+            return []
+
+        match_name = normalize_match_name(f"{home} vs {away}")
+        if not match_name or not match_name.strip():
+            return []
+
+        match_id = f"dom_{abs(hash((self.name, match_name, source_url)))}"
+
+        result: list[OddQuote] = []
+        for outcome, odd_str in [("1", o1), ("X", ox), ("2", o2)]:
+            mk, ok = normalize_market_and_outcome("Resultado Final", outcome)
+            if mk and ok:
+                try:
+                    odd_value = float(odd_str)
+                except ValueError:
+                    continue
+
+                result.append(
+                    OddQuote(
+                        bookmaker=self.name,
+                        match_id=match_id,
+                        match_name=match_name,
+                        market_key=mk,
+                        outcome_key=ok,
+                        odd=odd_value,
+                        source_url=source_url,
+                        confidence=confidence,
                     )
+                )
 
-            if len(result) == 3:
-                return result
-
-        return []
+        return result if len(result) == 3 else []
 
     def _fetch_single_game(self, game_url: str) -> list[OddQuote]:
         captured_payloads: list[Any] = []

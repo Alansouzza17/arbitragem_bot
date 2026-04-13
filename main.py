@@ -54,9 +54,11 @@ def collect_all_quotes():
 
     return all_quotes
 
-
 def log_matchability(quotes):
     grouped: dict[tuple[str, str], list] = {}
+    
+    for q in quotes[:20]:
+        logger.info("[DEBUG MATCH] %s | %s | %s | %s", q.bookmaker, q.match_name, q.outcome_key, q.odd)
 
     for quote in quotes:
         key = (normalize_match_name(quote.match_name), quote.market_key)
@@ -87,6 +89,15 @@ def run_cycle():
     quotes = collect_all_quotes()
     logger.info("Total de quotes coletadas: %d", len(quotes))
     logger.info("Resumo por casa: %s", summarize_quotes(quotes))
+
+    sample_by_house = {}
+    for q in quotes:
+        sample_by_house.setdefault(q.bookmaker, [])
+        if len(sample_by_house[q.bookmaker]) < 10:
+            sample_by_house[q.bookmaker].append(q.match_name)
+
+    for house, items in sample_by_house.items():
+        logger.info("[MATCHES %s] %s", house, items)
 
     log_matchability(quotes)
 
@@ -120,3 +131,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    

@@ -102,30 +102,50 @@ def normalize_team_name(team: str) -> str:
 
 
 def split_match_name(match_name: str) -> tuple[str, str]:
-    text = normalize_text(match_name)
+    text = remove_time_prefix(match_name)
+    text = normalize_text(text)
 
     separators = [" vs ", " v ", " x "]
+
     for sep in separators:
         if sep in text:
             left, right = text.split(sep, 1)
+
+            left = remove_time_prefix(left)
+            right = remove_time_prefix(right)
+
             return normalize_team_name(left), normalize_team_name(right)
 
-    # fallback: tenta quebrar no meio se vier esquisito
     words = text.split()
+
     if len(words) >= 4:
         mid = len(words) // 2
+
         left = normalize_team_name(" ".join(words[:mid]))
         right = normalize_team_name(" ".join(words[mid:]))
+
         return left, right
 
     return normalize_team_name(text), ""
 
 
 def normalize_match_name(match_name: str) -> str:
+    match_name = remove_time_prefix(match_name)
+
     home, away = split_match_name(match_name)
+
+    home = remove_time_prefix(home)
+    away = remove_time_prefix(away)
+
     if home and away:
         return f"{home} vs {away}"
+
     return home or away
+
+def remove_time_prefix(text: str) -> str:
+    text = re.sub(r"^\s*\d{1,2}[:h]?\d{2}\s+", "", text)
+    text = re.sub(r"^\s*\d{1,2}\s+", "", text)
+    return text.strip()
 
 
 def teams_match(a: str, b: str, threshold: float = 0.88) -> bool:
